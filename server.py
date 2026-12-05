@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Servidor de la botonera. Uso:  python server.py [puerto]   (por defecto 8000)"""
-import base64, hashlib, json, os, queue, re, socket, struct, sys, threading, uuid
+import base64, ctypes, hashlib, json, os, queue, re, socket, struct, sys, threading, time, uuid
+from ctypes import wintypes
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -9,7 +10,10 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE, "data.json")
 INDEX_FILE = os.path.join(BASE, "index.html")
 CONFIG_FILE = os.path.join(BASE, "config.json")
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
+_ports = [a for a in sys.argv[1:] if a.isdigit()]
+PORT = int(_ports[0]) if _ports else 8000
+# Las teclas funcionan siempre (solo en Windows). Para apagarlas: python server.py --sin-teclas
+KEYS_ENABLED = (os.name == "nt") and ("--sin-teclas" not in sys.argv)
 
 clients = []
 lock = threading.Lock()
@@ -90,7 +94,8 @@ def load_config():
     cfg = {"obs": {"host": "localhost", "port": 4455, "password": ""}}
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            cfg["obs"].update(json.load(f).get("obs", {}))
+            raw = json.load(f)
+        cfg["obs"].update(raw.get("obs", {}))
     except Exception:
         pass
     return cfg
@@ -294,6 +299,179 @@ def run_obs(scene, seconds):
         broadcast("obserror", {"message": "Error con OBS: %s" % e})
 
 
+# ---------------------------------------------------------------- Teclas (solo Windows)
+MODS = {"ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "windows": 0x5B, "super": 0x5B}
+VK_NAMES = {
+    "enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B, "tab": 0x09, "space": 0x20, "espacio": 0x20,
+    "backspace": 0x08, "retroceso": 0x08, "delete": 0x2E, "del": 0x2E, "supr": 0x2E, "insert": 0x2D, "ins": 0x2D,
+    "home": 0x24, "inicio": 0x24, "end": 0x23, "fin": 0x23, "pageup": 0x21, "repag": 0x21,
+    "pagedown": 0x22, "avpag": 0x22, "up": 0x26, "arriba": 0x26, "down": 0x28, "abajo": 0x28,
+    "left": 0x25, "izquierda": 0x25, "right": 0x27, "derecha": 0x27, "capslock": 0x14, "bloqmayus": 0x14,
+    "printscreen": 0x2C, "impr": 0x2C, "pause": 0x13, "numlock": 0x90, "scrolllock": 0x91,
+    "mas": 0xBB, "plus": 0xBB,
+    "volumeup": 0xAF, "subirvolumen": 0xAF, "volumedown": 0xAE, "bajarvolumen": 0xAE,
+    "volumemute": 0xAD, "silenciar": 0xAD, "playpause": 0xB3, "nexttrack": 0xB0, "siguiente": 0xB0,
+    "prevtrack": 0xB1, "anterior": 0xB1, "stop": 0xB2,
+}
+EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E}
+keys_lock = threading.Lock()
+
+
+def vk_for_char(c):
+    """Teclas de símbolos según la distribución de tu teclado (devuelve modificadores + tecla)."""
+    if os.name != "nt":
+        raise ValueError("Las teclas solo funcionan en Windows.")
+    f = ctypes.windll.user32.VkKeyScanW
+    f.restype = ctypes.c_short
+    f.argtypes = [ctypes.c_wchar]
+    r = f(c)
+    if r == -1:
+        raise ValueError('No puedo escribir "%s" con la distribución de tu teclado.' % c)
+    mods = (r >> 8) & 0xFF
+    out = []
+    if mods & 1:
+        out.append(0x10)
+    if mods & 2:
+        out.append(0x11)
+    if mods & 4:
+        out.append(0x12)
+    return out + [r & 0xFF]
+
+
+def vk_for_token(tok):
+    t = tok.strip().lower()
+    if t in MODS:
+        return [MODS[t]]
+    if t in VK_NAMES:
+        return [VK_NAMES[t]]
+    m = re.fullmatch(r"f(\d{1,2})", t)
+    if m and 1 <= int(m.group(1)) <= 24:
+        return [0x6F + int(m.group(1))]
+    m = re.fullmatch(r"(?:num|numpad)(\d)", t)
+    if m:
+        return [0x60 + int(m.group(1))]
+    if len(t) == 1:
+        if "a" <= t <= "z":
+            return [ord(t.upper())]
+        if "0" <= t <= "9":
+            return [ord(t)]
+        return vk_for_char(tok.strip())
+    raise ValueError('No conozco la tecla "%s".' % tok.strip())
+
+
+def parse_keys(text):
+    """Una acción por línea: 'ctrl+shift+m', 'esperar 500' o 'texto: hola'."""
+    steps = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = re.match(r"^(texto|text)\s*:\s?(.*)$", line, re.I)
+        if m:
+            if len(m.group(2)) > 500:
+                raise ValueError("El texto es demasiado largo (máximo 500 caracteres).")
+            steps.append(("text", m.group(2)))
+            continue
+        m = re.match(r"^(esperar|espera|wait)\s+(\d+)$", line, re.I)
+        if m:
+            steps.append(("wait", min(int(m.group(2)), 10000)))
+            continue
+        vks = []
+        for tok in line.split("+"):
+            if not tok.strip():
+                raise ValueError('Combinación inválida: "%s" (para la tecla + escribe "mas").' % line)
+            for vk in vk_for_token(tok):
+                if vk not in vks:
+                    vks.append(vk)
+        steps.append(("combo", vks))
+    if len(steps) > 50:
+        raise ValueError("Demasiados pasos (máximo 50).")
+    return steps
+
+
+ULONG_PTR = ctypes.c_size_t
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+def _send_input(vk, scan, flags):
+    u32 = ctypes.windll.user32
+    u32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+    u32.SendInput.restype = wintypes.UINT
+    inp = INPUT()
+    inp.type = 1  # INPUT_KEYBOARD
+    inp.ki.wVk, inp.ki.wScan, inp.ki.dwFlags = vk, scan, flags
+    if u32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)) != 1:
+        raise ValueError("Windows bloqueó la pulsación (¿el programa está abierto como administrador?).")
+
+
+def _key(vk, up):
+    scan = ctypes.windll.user32.MapVirtualKeyW(vk, 0)
+    _send_input(vk, scan, (2 if up else 0) | (1 if vk in EXTENDED else 0))
+
+
+def _unit(code, up):
+    _send_input(0, code, 4 | (2 if up else 0))  # KEYEVENTF_UNICODE
+
+
+def run_keys(steps):
+    with keys_lock:
+        for kind, val in steps:
+            if kind == "combo":
+                for vk in val:
+                    _key(vk, False)
+                    time.sleep(0.01)
+                time.sleep(0.04)
+                for vk in reversed(val):
+                    _key(vk, True)
+                    time.sleep(0.01)
+            elif kind == "wait":
+                time.sleep(val / 1000.0)
+            elif kind == "text":
+                data = val.encode("utf-16-le")
+                for i in range(0, len(data), 2):
+                    u = data[i] | (data[i + 1] << 8)
+                    _unit(u, False)
+                    _unit(u, True)
+                    time.sleep(0.005)
+            time.sleep(0.03)
+
+
+def run_keys_thread(keys_text):
+    try:
+        run_keys(parse_keys(keys_text))
+    except Exception as e:
+        broadcast("notice", {"message": "Teclas: %s" % e})
+
+
+def keys_map(data):
+    out = {}
+    if isinstance(data, list):
+        for c in data:
+            if isinstance(c, dict):
+                for s in c.get("sounds") or []:
+                    if isinstance(s, dict):
+                        out[str(s.get("id"))] = str(s.get("keys") or "")
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -324,6 +502,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif path == "/api/data":
             self.send_json(load_data())
+        elif path == "/api/keys/status":
+            self.send_json({"enabled": KEYS_ENABLED})
         elif path == "/api/obs/scenes":
             try:
                 self.send_json(obs_scenes())
@@ -390,13 +570,32 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, list):
                 self.send_json({"error": "Formato inválido"}, 400)
                 return
+            old_k, new_k = keys_map(load_data()), keys_map(body)
+            risky = [i for i, v in new_k.items() if v and v != old_k.get(i, "")]
+            if risky:
+                if not KEYS_ENABLED:
+                    self.send_json({"error": "Las teclas no están disponibles: solo funcionan en Windows y sin la opción --sin-teclas."}, 403)
+                    return
+                for i in risky:
+                    try:
+                        parse_keys(new_k[i])
+                    except ValueError as e:
+                        self.send_json({"error": "Teclas inválidas: %s" % e}, 400)
+                        return
             save_data(body)
             broadcast("data", {})
             self.send_json({"ok": True})
         elif path == "/api/play":
             src = str(body.get("src") or "")
             scene = str(body.get("scene") or "").strip()
-            if not src and not scene:
+            keys = ""
+            sid = str(body.get("sid") or "")
+            if sid:
+                for c in load_data():
+                    for snd in (c.get("sounds") or []) if isinstance(c, dict) else []:
+                        if isinstance(snd, dict) and snd.get("id") == sid:
+                            keys = str(snd.get("keys") or "")
+            if not src and not scene and not keys:
                 self.send_json({"error": "Nada que reproducir"}, 400)
                 return
             if src:
@@ -415,6 +614,11 @@ class Handler(BaseHTTPRequestHandler):
                     seconds = 0
                 seconds = max(0, min(seconds, 3600))
                 threading.Thread(target=run_obs, args=(scene, seconds), daemon=True).start()
+            if keys:
+                if KEYS_ENABLED:
+                    threading.Thread(target=run_keys_thread, args=(keys,), daemon=True).start()
+                else:
+                    broadcast("notice", {"message": "Las teclas no están disponibles: solo funcionan en Windows y sin la opción --sin-teclas."})
             self.send_json({"ok": True})
         elif path == "/api/obs/config":
             cfg = load_config()
@@ -454,6 +658,7 @@ if __name__ == "__main__":
     print("\n  Botonera lista\n")
     print("  En la PC (donde suena):   http://localhost:%d" % PORT)
     print("  En el celular (mismo Wi-Fi): http://%s:%d" % (lan_ip(), PORT))
+    print("\n  Teclas: %s" % ("ACTIVADAS (sin contraseña)" if KEYS_ENABLED else ("desactivadas (--sin-teclas)" if os.name == "nt" else "no disponibles (solo funcionan en Windows)")))
     print("\n  Ctrl+C para cerrar.\n")
     try:
         srv.serve_forever()
