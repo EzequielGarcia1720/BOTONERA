@@ -60,12 +60,18 @@ button.here.on{border-color:#2fb344;color:#2fb344}
 .dragghost{position:fixed;z-index:50;pointer-events:none;opacity:.92;transform:scale(1.06);filter:drop-shadow(0 8px 14px rgba(0,0,0,.35))}
 .s,.snd{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 .catnav,.catsheet,.catback{display:none}
+@keyframes slideNext{from{opacity:0;transform:translateX(36px)}to{opacity:1;transform:none}}
+@keyframes slidePrev{from{opacity:0;transform:translateX(-36px)}to{opacity:1;transform:none}}
+.slide-next{animation:slideNext .22s ease-out}
+.slide-prev{animation:slidePrev .22s ease-out}
+@media (prefers-reduced-motion:reduce){.slide-next,.slide-prev{animation:none}}
 .fab,.fabmenu{display:none}
 .fab{position:fixed;right:16px;bottom:calc(18px + env(safe-area-inset-bottom,0px));min-width:54px;height:54px;padding:0 18px;border-radius:27px;border:none;background:var(--accent);color:var(--accent-t);font-size:1.5rem;font-weight:700;line-height:1;box-shadow:0 4px 14px rgba(0,0,0,.35);z-index:14}
 .fab.edit{font-size:1rem}
 .fabmenu{position:fixed;right:16px;bottom:calc(84px + env(safe-area-inset-bottom,0px));flex-direction:column;align-items:flex-end;gap:8px;z-index:14}
 .fabmenu button{padding:12px 18px;border-radius:999px;font-weight:600;background:var(--card);box-shadow:0 3px 10px rgba(0,0,0,.3)}
 @media (max-width:600px){
+  #cats{touch-action:pan-y;min-height:60vh}
   .tabs{display:none}
   .catnav{display:flex;align-items:stretch;gap:6px;position:sticky;top:0;z-index:5;background:var(--bg);padding:8px 0;margin-top:2px}
   .catnav button{border-radius:12px;padding:11px 0;min-width:48px;font-size:1rem}
@@ -347,6 +353,7 @@ input.num{flex:0 0 90px;min-width:70px}
     });
     renderMoveBar();
     updateFab();
+    if(slideDir){box.classList.remove('slide-next','slide-prev');void box.offsetWidth;box.classList.add(slideDir>0?'slide-next':'slide-prev');slideDir=0;}
     preload();
   }
 
@@ -505,6 +512,28 @@ input.num{flex:0 0 90px;min-width:70px}
       }
     });
   }
+
+  /* ---------- deslizar para cambiar de categoría (celular) ---------- */
+  var swipe=null,slideDir=0;
+  (function(){
+    var area=$('cats');
+    area.addEventListener('touchstart',function(e){
+      if(!isMobile()||e.touches.length!==1||editMode||moveMode||sheetOpen){swipe=null;return;}
+      swipe={x:e.touches[0].clientX,y:e.touches[0].clientY};
+    },{passive:true});
+    area.addEventListener('touchcancel',function(){swipe=null;},{passive:true});
+    area.addEventListener('touchend',function(e){
+      if(!swipe)return;
+      var t=e.changedTouches[0],dx=t.clientX-swipe.x,dy=t.clientY-swipe.y;swipe=null;
+      if(Math.abs(dx)<60||Math.abs(dx)<Math.abs(dy)*1.6)return;
+      var idx=-1;data.forEach(function(c,i){if(c.id===activeCat)idx=i;});
+      var ni=idx+(dx<0?1:-1);
+      if(idx<0||ni<0||ni>=data.length)return;
+      dragBlock=true;setTimeout(function(){dragBlock=false;},350);
+      slideDir=dx<0?1:-1;selectCat(data[ni].id);
+    },{passive:true});
+    area.addEventListener('animationend',function(){area.classList.remove('slide-next','slide-prev');});
+  })();
 
   /* ---------- selector de categorías para celular ---------- */
   var sheetOpen=false;
